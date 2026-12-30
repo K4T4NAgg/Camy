@@ -161,13 +161,13 @@ class Session:
                         if camera is None:
                             try:
                                 camera = pyvirtualcam.Camera(
-                                    WIDTH, HEIGHT, self.fps, backend="obs",
-                                    fmt=pyvirtualcam.PixelFormat.I420)
+                                    WIDTH, HEIGHT, self.fps, backend="unitycapture",
+                                    device="WebcamPro", fmt=pyvirtualcam.PixelFormat.I420)
                             except Exception as error:
                                 raise RuntimeError(
-                                    "No se pudo abrir la cámara virtual. Instalá OBS Studio "
-                                    f"y cerrá su cámara virtual. ({error})")
-                            self.emit("status", f"Transmitiendo a {camera.device}")
+                                    "No se encontró la cámara virtual. Volvé a ejecutar "
+                                    f"el instalador de WebcamPro. ({error})")
+                            self.emit("status", "Listo: elegí la cámara WebcamPro en tu aplicación")
                         yuv = frame.reformat(width=WIDTH, height=HEIGHT, format="yuv420p")
                         data = adjust(yuv.to_ndarray(), self.look)
                         camera.send(data)
