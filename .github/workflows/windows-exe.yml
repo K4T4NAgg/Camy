@@ -1,0 +1,46 @@
+name: Windows EXE corregido
+on:
+  push:
+    branches: [main]
+    paths:
+      - "windows/**"
+      - ".github/workflows/windows-exe.yml"
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  exe:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+        working-directory: windows
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Instalar dependencias
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt pyinstaller
+      - name: Descargar ADB
+        run: |
+          curl -fL --retry 3 -o platform-tools.zip https://dl.google.com/android/repository/platform-tools-latest-windows.zip
+          python -m zipfile -e platform-tools.zip .
+      - name: Compilar EXE
+        run: |
+          python -m PyInstaller --noconfirm --clean --onefile --windowed \
+            --name WebcamPro \
+            --collect-all customtkinter \
+            --collect-all av \
+            --collect-all pyvirtualcam \
+            --add-binary "platform-tools/adb.exe;adb" \
+            --add-binary "platform-tools/AdbWinApi.dll;adb" \
+            --add-binary "platform-tools/AdbWinUsbApi.dll;adb" \
+            main.py
+      - uses: actions/upload-artifact@v7
+        with:
+          name: WebcamPro-Windows
+          path: windows/dist/WebcamPro.exe
+          if-no-files-found: error
