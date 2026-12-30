@@ -15,6 +15,7 @@ from pathlib import Path
 
 import av
 import customtkinter as ctk
+import numpy as np
 import pyvirtualcam
 
 VIDEO_PORT, CONTROL_PORT = 5000, 5001
@@ -63,11 +64,32 @@ def setup_usb():
         adb("forward", f"tcp:{port}", f"tcp:{port}")
 
 
+def adjust(data, look):
+    """Espejo, volteo, brillo y contraste sobre un cuadro I420."""
+    if not (look["mirror"] or look["flip"] or look["brightness"] or look["contrast"] != 1):
+        return data
+    flat = data.reshape(-1)
+    size = WIDTH * HEIGHT
+    planes = [
+        flat[:size].reshape(HEIGHT, WIDTH),
+        flat[size:size + size // 4].reshape(HEIGHT // 2, WIDTH // 2),
+        flat[size + size // 4:].reshape(HEIGHT // 2, WIDTH // 2),
+    ]
+    step_x = -1 if look["mirror"] else 1
+    step_y = -1 if look["flip"] else 1
+    planes = [p[::step_y, ::step_x] for p in planes]
+    if look["brightness"] or look["contrast"] != 1:
+        table = (np.arange(256) - 128) * look["contrast"] + 128 + look["brightness"]
+        planes[0] = np.clip(table, 0, 255).astype(np.uint8)[planes[0]]
+    return np.concatenate([p.ravel() for p in planes]).reshape(data.shape)
+
+
 class Session:
     """Una conexión. Los hilos avisan a la interfaz por la cola `events`."""
 
-    def __init__(self, host, pin, usb, events):
+    def __init__(self, host, pin, usb, events, look):
         self.host, self.pin, self.usb, self.events = host, pin, usb, events
+        self.look = look
         self.stop = threading.Event()
         self.commands = {}
         self.lock = threading.Lock()
@@ -147,10 +169,12 @@ class Session:
                                     f"y cerrá su cámara virtual. ({error})")
                             self.emit("status", f"Transmitiendo a {camera.device}")
                         yuv = frame.reformat(width=WIDTH, height=HEIGHT, format="yuv420p")
-                        camera.send(yuv.to_ndarray())
+                        data = adjust(yuv.to_ndarray(), self.look)
+                        camera.send(data)
                         if time.monotonic() - last_preview > 0.1:
                             last_preview = time.monotonic()
-                            small = frame.reformat(width=480, height=270, format="rgb24")
+                            shown = av.VideoFrame.from_ndarray(data, format="yuv420p")
+                            small = shown.reformat(width=480, height=270, format="rgb24")
                             self.emit("preview", small.to_image())
         except Exception as error:
             self.fail(error)
@@ -181,16 +205,25 @@ class App(ctk.CTk):
         self.events = queue.Queue()
         self.session = None
         self.cameras = {}
+        self.retry = None
+        self.connected = False
+        saved = self.load_settings()
+        self.look = {"mirror": False, "flip": False, "brightness": 0, "contrast": 1,
+                     **saved.get("look", {})}
         body = ctk.CTkScrollableFrame(self)
         body.pack(fill="both", expand=True, padx=10, pady=10)
 
         self.mode = ctk.CTkSegmentedButton(body, values=["USB", "Wi-Fi"])
-        self.mode.set("USB")
+        self.mode.set(saved.get("mode", "USB"))
         self.mode.pack(fill="x", pady=4)
         self.ip = ctk.CTkEntry(body, placeholder_text="IP del celular (solo Wi-Fi)")
         self.ip.pack(fill="x", pady=4)
         self.pin = ctk.CTkEntry(body, placeholder_text="PIN que muestra el celular")
         self.pin.pack(fill="x", pady=4)
+        if saved.get("ip"):
+            self.ip.insert(0, saved["ip"])
+        if saved.get("pin"):
+            self.pin.insert(0, saved["pin"])
         self.button = ctk.CTkButton(body, text="Conectar", command=self.toggle)
         self.button.pack(fill="x", pady=4)
         self.status = ctk.CTkLabel(body, text="Desconectado", wraplength=500)
@@ -210,6 +243,13 @@ class App(ctk.CTk):
         self.torch = ctk.CTkSwitch(body, text="Flash",
                                    command=lambda: self.send(cmd="torch", on=bool(self.torch.get())))
         self.torch.pack(anchor="w", pady=4)
+        self.look_switch(body, "Espejo", "mirror")
+        self.look_switch(body, "Voltear vertical", "flip")
+        for text, key, low, high in (("Brillo", "brightness", -60, 60),
+                                     ("Contraste", "contrast", 0.5, 1.5)):
+            widget = self.slider(body, text, lambda v, k=key: self.look.__setitem__(k, v))
+            widget.configure(from_=low, to=high)
+            widget.set(self.look[key])
         self.protocol("WM_DELETE_WINDOW", self.quit_app)
         self.after(30, self.poll)
 
@@ -231,26 +271,65 @@ class App(ctk.CTk):
         if name in self.cameras:
             self.send(cmd="set_camera", id=self.cameras[name])
 
+    def look_switch(self, parent, text, key):
+        widget = ctk.CTkSwitch(parent, text=text)
+        widget.configure(command=lambda: self.look.__setitem__(key, bool(widget.get())))
+        if self.look[key]:
+            widget.select()
+        widget.pack(anchor="w", pady=4)
+
+    def load_settings(self):
+        try:
+            return json.loads((DATA_DIR / "settings.json").read_text("utf-8"))
+        except (OSError, ValueError):
+            return {}
+
+    def save_settings(self):
+        data = {"mode": self.mode.get(), "ip": self.ip.get().strip(),
+                "pin": self.pin.get().strip(), "look": self.look}
+        try:
+            DATA_DIR.mkdir(parents=True, exist_ok=True)
+            (DATA_DIR / "settings.json").write_text(json.dumps(data), "utf-8")
+        except OSError:
+            pass
+
     def toggle(self):
-        if self.session:
+        if self.session or self.retry:
             self.disconnect("Desconectado")
-            return
+        else:
+            self.connected = False
+            self.start_session()
+
+    def start_session(self):
+        self.retry = None
         usb = self.mode.get() == "USB"
         host = "127.0.0.1" if usb else self.ip.get().strip()
         pin = self.pin.get().strip()
         if not host or not pin:
-            self.status.configure(text="Completá la IP (en Wi-Fi) y el PIN")
+            self.disconnect("Completá la IP (en Wi-Fi) y el PIN")
             return
-        self.session = Session(host, pin, usb, self.events)
+        self.save_settings()
+        self.session = Session(host, pin, usb, self.events, self.look)
         self.button.configure(text="Desconectar")
         self.status.configure(text="Conectando…")
 
     def disconnect(self, message):
+        if self.retry:
+            self.after_cancel(self.retry)
+            self.retry = None
         if self.session:
             self.session.close()
         self.session = None
         self.button.configure(text="Conectar")
         self.status.configure(text=message)
+
+    def lost(self, message):
+        """Si ya había conectado, vuelve a intentar solo."""
+        self.disconnect(f"Error: {message}")
+        if self.connected and message != "PIN incorrecto":
+            self.status.configure(text=f"Reconectando… ({message})")
+            self.button.configure(text="Cancelar")
+            self.retry = self.after(3000, self.start_session)
 
     def apply_caps(self, caps):
         self.cameras = {c["name"]: c["id"] for c in caps["cameras"]}
@@ -278,8 +357,9 @@ class App(ctk.CTk):
             if kind == "status":
                 self.status.configure(text=data)
             elif kind == "error":
-                self.disconnect(f"Error: {data}")
+                self.lost(data)
             elif kind == "caps":
+                self.connected = True
                 self.apply_caps(data)
             elif kind == "preview":
                 image = ctk.CTkImage(light_image=data, size=(480, 270))
@@ -288,6 +368,7 @@ class App(ctk.CTk):
         self.after(30, self.poll)
 
     def quit_app(self):
+        self.save_settings()
         if self.session:
             self.session.close()
         self.destroy()
